@@ -1,126 +1,99 @@
-#!/usr/bin/env python3
-"""Entry program for the make.fun news-image-20261204 competition.
+"""Carry the finished front page to the place the grader reads from.
 
-The entry is one image summing up the world news of Friday
-4 December 2026: González returns to Venezuela after two years in
-Spanish exile; a Houthi missile is intercepted over Riyadh and a
-tanker is reported hit by a mine in Hormuz; Trump signs a sweeping
-permitting overhaul; Serbia's ex-ruling party boycotts the
-presidential vote. The image ships in this repository as ``entry.png``
-(it was drawn by a scripted build; see the job notes). This program's
-job is only to place those exact bytes where the grader looks for
-them:
-
-    <output dir>/entry.png
-
-The output dir is ``$MAKEFUN_OUTPUT_DIR`` when that variable is set
-(the local-test convention) and ``/output`` otherwise (the sandbox).
-Copying a committed asset is deterministic by construction: run it
-twice and the two outputs are byte-identical.
-
-Before anything is written, the asset is validated: it must carry
-the PNG signature and stay within the competition's size cap, or the
-program fails without touching the output directory. The copy itself
-is atomic -- the bytes land in a temporary file inside the output
-directory and are renamed into place -- so a partial output can never
-be graded. The output is then made world-readable (mode 0o644) so the
-grader, which reads outputs as a different user than the entry process,
-can read it regardless of the process umask.
-
-Standard library only; no network. Python 3.13 in the sandbox.
+The picture itself -- one newspaper page summing up the world news of
+Friday 4 December 2026 -- is already finished and committed in this
+repository as ``entry.png``. This program draws nothing and changes
+nothing: it only checks that the committed picture is a genuine PNG
+inside the size limit, then sets its exact bytes down as ``entry.png``
+in the grader's output directory, and reads the copy back to prove it
+matches the original byte for byte.
 """
 
 import os
 import sys
 from pathlib import Path
 
-ASSET_NAME = "entry.png"
-DEFAULT_OUTPUT_DIR = "/output"
-OUTPUT_ENV_VAR = "MAKEFUN_OUTPUT_DIR"
-
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-MAX_ASSET_BYTES = 1_048_576  # competition cap: 1 MiB
+PNG_HEAD = b"\x89PNG\r\n\x1a\n"
+SIZE_LIMIT = 1_048_576
+PICTURE_NAME = "entry.png"
+READABLE_BY_ALL = 0o644
 
 
-def validate_asset(data: bytes) -> str | None:
-    """Return an error message if the asset is not a gradable PNG."""
-    if len(data) > MAX_ASSET_BYTES:
-        return (
-            f"asset is {len(data)} bytes, over the "
-            f"{MAX_ASSET_BYTES}-byte competition cap"
-        )
-    if not data.startswith(PNG_SIGNATURE):
-        return "asset does not start with the PNG signature"
-    return None
+def complain(message):
+    """Report a clean, named failure and stop with a non-zero exit."""
+    print(f"error: {message}", file=sys.stderr)
+    raise SystemExit(1)
 
 
-def asset_path() -> Path:
-    """The committed image, sitting next to this file in /bot."""
-    return Path(__file__).resolve().parent / ASSET_NAME
-
-
-def output_dir() -> Path:
-    """Where the grader reads the entry from."""
-    override = os.environ.get(OUTPUT_ENV_VAR)
-    return Path(override) if override else Path(DEFAULT_OUTPUT_DIR)
-
-
-def main() -> int:
-    source = asset_path()
-    if not source.is_file():
-        print(f"error: asset not found: {source}", file=sys.stderr)
-        return 1
-
-    data = source.read_bytes()
-    problem = validate_asset(data)
-    if problem is not None:
-        print(f"error: invalid asset {source}: {problem}", file=sys.stderr)
-        return 1
-
-    dest_dir = output_dir()
+def load_committed_picture(repo_dir):
+    """Read and sanity-check the picture shipped in this repository."""
+    picture = repo_dir / PICTURE_NAME
     try:
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        blob = picture.read_bytes()
     except OSError as exc:
-        print(
-            f"error: could not create output directory {dest_dir}: {exc}",
-            file=sys.stderr,
+        complain(f"could not read committed picture {picture}: {exc}")
+    if not blob.startswith(PNG_HEAD):
+        complain("committed picture is not a PNG file (bad signature)")
+    if len(blob) > SIZE_LIMIT:
+        complain(
+            f"committed picture is {len(blob)} bytes, "
+            f"over the {SIZE_LIMIT}-byte limit"
         )
-        return 1
-    dest = dest_dir / ASSET_NAME
+    return blob
 
-    # Write to a temp file in the same directory, then rename, so the
-    # destination only ever appears complete. The temp name is fixed:
-    # no randomness or timestamps anywhere in this program.
-    tmp = dest_dir / f".{ASSET_NAME}.tmp"
+
+def prepare_output_dir():
+    """Resolve the grader's output directory and make sure it exists."""
+    chosen = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    folder = Path(chosen)
     try:
-        tmp.write_bytes(data)
-        os.replace(tmp, dest)
+        folder.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        tmp.unlink(missing_ok=True)
-        print(f"error: could not write output {dest}: {exc}", file=sys.stderr)
-        return 1
+        complain(f"could not create output directory {folder}: {exc}")
+    return folder
 
-    # The grader reads the output as a different user than the entry
-    # process, so the output must be world-readable regardless of the
-    # process umask.
+
+def lay_down(blob, folder):
+    """Write the picture atomically, then make it world-readable."""
+    target = folder / PICTURE_NAME
+    staging = folder / (PICTURE_NAME + ".staging")
     try:
-        os.chmod(dest, 0o644)
+        with open(staging, "wb") as handle:
+            handle.write(blob)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(staging, target)
     except OSError as exc:
-        print(
-            f"error: could not set permissions on output {dest}: {exc}",
-            file=sys.stderr,
-        )
-        return 1
+        try:
+            staging.unlink(missing_ok=True)
+        except OSError:
+            pass
+        complain(f"could not write output picture {target}: {exc}")
+    try:
+        os.chmod(target, READABLE_BY_ALL)
+    except OSError as exc:
+        complain(f"could not set permissions on output picture {target}: {exc}")
+    return target
 
-    # A copy must be exact; verify before claiming success so a short
-    # write can never pass silently.
-    if dest.read_bytes() != data:
-        print(f"error: copied file differs from asset: {dest}", file=sys.stderr)
-        return 1
 
-    print(f"wrote {dest} ({dest.stat().st_size} bytes)")
-    return 0
+def confirm_copy(blob, target):
+    """Read the delivered picture back and compare it with the original."""
+    try:
+        delivered = target.read_bytes()
+    except OSError as exc:
+        complain(f"could not read back output picture {target}: {exc}")
+    if delivered != blob:
+        complain("output picture does not match the committed picture")
+
+
+def main():
+    repo_dir = Path(__file__).resolve().parent
+    blob = load_committed_picture(repo_dir)
+    folder = prepare_output_dir()
+    target = lay_down(blob, folder)
+    confirm_copy(blob, target)
+    print(f"wrote {target} ({len(blob)} bytes)")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
